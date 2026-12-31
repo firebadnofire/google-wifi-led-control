@@ -1,0 +1,158 @@
+name: Phase two OpenWrt package validation
+'on':
+  push:
+    branches:
+    - ci/phase2-openwrt-validation
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    container:
+      image: node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5
+    timeout-minutes: 18
+    env:
+      OPENWRT_VERSION: 25.12.2
+      OPENWRT_TARGET: ipq40xx
+      OPENWRT_SUBTARGET: chromium
+      OPENWRT_ARCH: arm_cortex-a7_neon-vfpv4
+      SDK_FILE: openwrt-sdk-25.12.2-ipq40xx-chromium_gcc-14.3.0_musl_eabi.Linux-x86_64.tar.zst
+      SDK_SHA256: 574197ecb6f0f858c76d674088a936cb5fbedfa6c352614643eb66e0b3084711
+    steps:
+    - name: Measure and check runner capacity
+      shell: bash
+      run: |
+        set -euo pipefail
+        df -PB1 .
+        [[ "$(df --output=avail -B1 . | tail -n1)" -ge 19327352832 ]]
+        node -e 'if (Number(process.versions.node.split(".")[0]) < 20) process.exit(1)'
+    - name: Fetch exact validation revision
+      shell: bash
+      run: |
+        set -euo pipefail
+        git init
+        git fetch --no-tags --depth=1 "https://pubcode.archuser.org/${GITHUB_REPOSITORY}.git" "$GITHUB_REF"
+        git checkout --detach "$GITHUB_SHA"
+        [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+        printf 'RELEASE_VERSION=%s\n' "$(sed -n 's/^PKG_VERSION:=//p' Makefile)" >> "$GITHUB_ENV"
+        mkdir -p .openwrt-sdk/dl
+        printf fixture > .openwrt-sdk/dl/.phase2-sentinel
+    - name: Install build dependencies and pinned Rust toolchain
+      run: |
+        set -euo pipefail
+        cd "${LOCAL_WORKSPACE:-${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is not set}}"
+        printf 'Using workflow workspace: %s\n' "$PWD"
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install --yes --no-install-recommends \
+          bash build-essential bzip2 ca-certificates curl file gawk gettext git gnupg jq \
+          libncurses-dev libssl-dev make perl python3 python3-distutils python3-setuptools \
+          rsync tar unzip wget zlib1g-dev zstd
+        rm -rf /var/lib/apt/lists/*
+
+        rustup_url='https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init'
+        rustup_sha256='20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c'
+        curl --fail --location --retry 3 --output /tmp/rustup-init "$rustup_url"
+        printf '%s  %s\n' "$rustup_sha256" /tmp/rustup-init | sha256sum --check --strict
+        chmod 0755 /tmp/rustup-init
+        CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup /tmp/rustup-init \
+          -y --no-modify-path --profile minimal --default-toolchain 1.90.0 \
+          --component rustfmt,clippy --target armv7-unknown-linux-musleabihf
+        rm -f /tmp/rustup-init
+        for command in cargo rustc rustup rustfmt clippy-driver; do
+          ln -sf "/root/.cargo/bin/$command" "/usr/local/bin/$command"
+        done
+    - name: Verify runner dependencies
+      run: |
+        set -euo pipefail
+        cd "${LOCAL_WORKSPACE:-${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is not set}}"
+        for command in bash cargo rustc rustup rustfmt clippy-driver curl jq gpg base64 python3 tar zstd sha256sum file make gcc g++ rsync; do
+          command -v "$command" >/dev/null || { echo "required runner command missing: $command" >&2; exit 1; }
+        done
+        rustc --version
+        cargo --version
+    - name: Download and verify official OpenWrt SDK
+      run: |
+        set -euo pipefail
+        cd "${LOCAL_WORKSPACE:-${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is not set}}"
+        mkdir -p .cache/openwrt .openwrt-sdk/dl
+        sdk="$(mktemp -d "${RUNNER_TEMP:-/tmp}/openwrt-sdk.XXXXXXXX")"
+        printf 'OPENWRT_JOB_SDK=%s\n' "$sdk" >> "${GITHUB_ENV:?}"
+        archive=".cache/openwrt/$SDK_FILE"
+        if [[ ! -f $archive ]]; then
+          curl --fail --location --retry 3 --output "$archive" \
+            "https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$OPENWRT_TARGET/$OPENWRT_SUBTARGET/$SDK_FILE"
+        fi
+        printf '%s  %s\n' "$SDK_SHA256" "$archive" | sha256sum --check --strict
+        tar --zstd --extract --file "$archive" --directory "$sdk" --strip-components=1
+    - name: Build installable OpenWrt packages
+      run: |
+        set -euo pipefail
+        cd "${LOCAL_WORKSPACE:-${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is not set}}"
+        sdk="${OPENWRT_JOB_SDK:?Missing private OpenWrt SDK directory}"
+        download_cache="$PWD/.openwrt-sdk/dl"
+        mkdir -p "$sdk/package/gale-led"
+        rsync -a --delete \
+          --exclude='.git/' --exclude='.cache/' --exclude='.openwrt-sdk/' --exclude='release/' --exclude='target/' \
+          ./ "$sdk/package/gale-led/"
+        {
+          echo 'CONFIG_PACKAGE_gale-led=m'
+          echo 'CONFIG_PACKAGE_luci-app-gale-led=m'
+        } >> "$sdk/.config"
+        make -C "$sdk" DL_DIR="$download_cache" defconfig
+        make -C "$sdk" DL_DIR="$download_cache" package/gale-led/clean
+        make -C "$sdk" DL_DIR="$download_cache" package/gale-led/compile V=s
+    - name: Collect and inspect release packages
+      run: |
+        set -euo pipefail
+        cd "${LOCAL_WORKSPACE:-${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is not set}}"
+        rm -rf release
+        mkdir release
+        mapfile -t packages < <(find "${OPENWRT_JOB_SDK:?}/bin/packages" -type f \
+          \( -name "gale-led-${RELEASE_VERSION}-*.apk" -o -name "luci-app-gale-led-${RELEASE_VERSION}-*.apk" \) \
+          | LC_ALL=C sort)
+        if (( ${#packages[@]} != 2 )); then
+          printf 'expected exactly two APKs, found %d\n' "${#packages[@]}" >&2
+          printf '%s\n' "${packages[@]}" >&2
+          exit 1
+        fi
+        cp -- "${packages[@]}" release/
+        test "$(find release -maxdepth 1 -name '*.apk' | wc -l)" -eq 2
+        file release/*.apk
+    - name: Measure build and verify retained packages
+      if: always()
+      shell: bash
+      run: |
+        set -euo pipefail
+        df -PB1 .
+        if [[ -d "${OPENWRT_JOB_SDK:-}" ]]; then du -sB1 "$OPENWRT_JOB_SDK"; fi
+        if [[ -d .openwrt-sdk/dl ]]; then du -sB1 .openwrt-sdk/dl; fi
+        if [[ -d release ]]; then
+            du -sB1 release
+            sha256sum release/*.apk
+        fi
+    - name: Remove the OpenWrt SDK extraction and build tree
+      if: always()
+      shell: bash
+      run: |
+        case "${OPENWRT_JOB_SDK:-}" in
+          "${RUNNER_TEMP:-/tmp}"/openwrt-sdk.*)
+            rm -rf -- "$OPENWRT_JOB_SDK" || echo "warning: could not remove the OpenWrt SDK work tree" >&2
+            ;;
+        esac
+    - name: Check cleanup and cache preservation
+      if: always()
+      shell: bash
+      run: |
+        set -euo pipefail
+        df -PB1 .
+        [[ -n "${OPENWRT_JOB_SDK:-}" && ! -e "$OPENWRT_JOB_SDK" ]]
+        [[ "$(cat .openwrt-sdk/dl/.phase2-sentinel)" == fixture ]]
+        [[ "$(find release -maxdepth 1 -name '*.apk' | wc -l)" == 2 ]]
+    - name: Upload unsigned validation packages
+      uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
+      with:
+        name: openwrt-phase2-packages
+        path: release/*.apk
+        retention-days: 1
+        if-no-files-found: error
