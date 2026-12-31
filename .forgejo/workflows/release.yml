@@ -138,7 +138,8 @@ jobs:
             trap 'rm -f -- "$partial" || echo "warning: could not remove the partial OpenWrt SDK download" >&2' EXIT
             trap 'exit 130' INT
             trap 'exit 143' TERM
-            curl --fail --location --retry 3 --connect-timeout 15 --max-time 240 --retry-max-time 300 \
+            curl --fail --location --retry 3 --connect-timeout 15 \
+              --speed-limit 16384 --speed-time 90 --max-time 3600 --retry-max-time 3600 \
               --output "$partial" \
               "https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$OPENWRT_TARGET/$OPENWRT_SUBTARGET/$SDK_FILE"
             printf '%s  %s\n' "$SDK_SHA256" "$partial" | sha256sum --check --strict
