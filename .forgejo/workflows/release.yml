@@ -129,31 +129,34 @@ jobs:
         run: |
           set -euo pipefail
           cd "${LOCAL_WORKSPACE:-${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is not set}}"
-          mkdir -p .cache/openwrt .openwrt-sdk
+          mkdir -p .cache/openwrt .openwrt-sdk/dl
+          sdk="$(mktemp -d "${RUNNER_TEMP:-/tmp}/openwrt-sdk.XXXXXXXX")"
+          printf 'OPENWRT_JOB_SDK=%s\n' "$sdk" >> "${GITHUB_ENV:?}"
           archive=".cache/openwrt/$SDK_FILE"
           if [[ ! -f $archive ]]; then
             curl --fail --location --retry 3 --output "$archive" \
               "https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$OPENWRT_TARGET/$OPENWRT_SUBTARGET/$SDK_FILE"
           fi
           printf '%s  %s\n' "$SDK_SHA256" "$archive" | sha256sum --check --strict
-          tar --zstd --extract --file "$archive" --directory .openwrt-sdk --strip-components=1
+          tar --zstd --extract --file "$archive" --directory "$sdk" --strip-components=1
 
       - name: Build installable OpenWrt packages
         run: |
           set -euo pipefail
           cd "${LOCAL_WORKSPACE:-${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is not set}}"
-          rm -rf .openwrt-sdk/package/gale-led
-          mkdir -p .openwrt-sdk/package/gale-led
+          sdk="${OPENWRT_JOB_SDK:?Missing private OpenWrt SDK directory}"
+          download_cache="$PWD/.openwrt-sdk/dl"
+          mkdir -p "$sdk/package/gale-led"
           rsync -a --delete \
-            --exclude='.git/' --exclude='.openwrt-sdk/' --exclude='release/' --exclude='target/' \
-            ./ .openwrt-sdk/package/gale-led/
+            --exclude='.git/' --exclude='.cache/' --exclude='.openwrt-sdk/' --exclude='release/' --exclude='target/' \
+            ./ "$sdk/package/gale-led/"
           {
             echo 'CONFIG_PACKAGE_gale-led=m'
             echo 'CONFIG_PACKAGE_luci-app-gale-led=m'
-          } >> .openwrt-sdk/.config
-          make -C .openwrt-sdk defconfig
-          make -C .openwrt-sdk package/gale-led/clean
-          make -C .openwrt-sdk package/gale-led/compile V=s
+          } >> "$sdk/.config"
+          make -C "$sdk" DL_DIR="$download_cache" defconfig
+          make -C "$sdk" DL_DIR="$download_cache" package/gale-led/clean
+          make -C "$sdk" DL_DIR="$download_cache" package/gale-led/compile V=s
 
       - name: Collect and inspect release packages
         run: |
@@ -161,7 +164,7 @@ jobs:
           cd "${LOCAL_WORKSPACE:-${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is not set}}"
           rm -rf release
           mkdir release
-          mapfile -t packages < <(find .openwrt-sdk/bin/packages -type f \
+          mapfile -t packages < <(find "${OPENWRT_JOB_SDK:?}/bin/packages" -type f \
             \( -name "gale-led-${RELEASE_VERSION}-*.apk" -o -name "luci-app-gale-led-${RELEASE_VERSION}-*.apk" \) \
             | LC_ALL=C sort)
           if (( ${#packages[@]} != 2 )); then
@@ -225,3 +228,13 @@ jobs:
           export RELEASE_NAME="Google Wifi LED Control $RELEASE_TAG"
           bash ./scripts/publish-release.sh forgejo release
           bash ./scripts/publish-release.sh github release
+
+      - name: Remove the OpenWrt SDK extraction and build tree
+        if: always()
+        shell: bash
+        run: |
+          case "${OPENWRT_JOB_SDK:-}" in
+            "${RUNNER_TEMP:-/tmp}"/openwrt-sdk.*)
+              rm -rf -- "$OPENWRT_JOB_SDK" || echo "warning: could not remove the OpenWrt SDK work tree" >&2
+              ;;
+          esac
