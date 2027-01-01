@@ -36,6 +36,31 @@ jobs:
       CI_KEY_PASSPHRASE: ${{ secrets.CI_KEY_PASSPHRASE }}
 
     steps:
+      - name: Verify the checkout runtime
+        if: ${{ env.LOCAL_RELEASE_DRY_RUN != '1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v node >/dev/null && node -e 'process.exit(process.versions.node.split(".")[0] === "20" ? 0 : 1)'; then
+            node --version
+            exit 0
+          fi
+          [[ "$(uname -m)" == x86_64 ]] || {
+            echo 'The pinned OpenWrt build and checkout runtime require x86_64.' >&2
+            exit 1
+          }
+          node_version=v20.20.2
+          node_archive="node-${node_version}-linux-x64.tar.xz"
+          node_sha256=df770b2a6f130ed8627c9782c988fda9669fa23898329a61a871e32f965e007d
+          node_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/openwrt-node.XXXXXXXX")"
+          trap 'rm -f -- "${node_dir}/${node_archive}"' EXIT
+          curl --fail --location --silent --show-error --retry 3 \
+            --output "${node_dir}/${node_archive}" "https://nodejs.org/dist/${node_version}/${node_archive}"
+          printf '%s  %s\n' "$node_sha256" "${node_dir}/${node_archive}" | sha256sum --check --strict
+          tar --extract --xz --file "${node_dir}/${node_archive}" --directory "$node_dir" --strip-components=1
+          "${node_dir}/bin/node" --version
+          printf '%s\n' "${node_dir}/bin" >> "${GITHUB_PATH:?}"
+
       - name: Check out requested source tag
         if: ${{ env.LOCAL_RELEASE_DRY_RUN != '1' }}
         uses: actions/checkout@v4.2.2
